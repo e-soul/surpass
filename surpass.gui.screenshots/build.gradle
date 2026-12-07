@@ -1,0 +1,111 @@
+plugins {
+    id "java"
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation project(":surpass.api")
+    implementation project(":surpass.gui")
+}
+
+def guiExports = ["--add-exports", "surpass.gui/org.esoul.surpass.gui=surpass.gui.screenshots"]
+
+tasks.named("compileJava") {
+    options.compilerArgs += guiExports
+}
+
+interface ScreenshotExecOps {
+    @javax.inject.Inject
+    ExecOperations getExecOperations()
+}
+
+def execOps = project.objects.newInstance(ScreenshotExecOps).execOperations
+
+// The release version from -Pversion; it is part of the image file names so that browsers don't show cached old screenshots.
+def screenshotVersion = project.version.toString()
+def screenshotsDir = layout.buildDirectory.dir("screenshots").get().asFile
+
+tasks.register("screenshots", Exec) {
+    group = "documentation"
+    description = "Drives the GUI through every screen and writes WebP screenshots named <screen>-<version>.webp into build/screenshots. Set the version with -Pversion."
+    dependsOn tasks.named("jar")
+
+    def modulePath = files(tasks.named("jar")) + configurations.runtimeClasspath
+    dependsOn modulePath
+
+    outputs.upToDateWhen { false }
+
+    def launcher = javaToolchains.launcherFor(java.toolchain)
+    def dataDir = findProperty("screenshotDataDir") ?: "${System.getProperty("user.home")}/.surpass"
+    def exe = System.getProperty("os.name").toLowerCase().contains("windows") ? ".exe" : ""
+    def ffmpeg = System.getenv("PATH").split(File.pathSeparator).collect { new File(it, "ffmpeg" + exe) }.find { it.isFile() }
+
+    doFirst {
+        if (!ffmpeg) {
+            throw new GradleException("ffmpeg was not found on PATH.")
+        }
+        screenshotsDir.deleteDir()
+        commandLine([launcher.get().executablePath.asFile.absolutePath, "--enable-native-access=com.formdev.flatlaf"] + guiExports +
+                    ["-p", modulePath.asPath, "--add-modules", "ALL-MODULE-PATH", "-m", "surpass.gui.screenshots/org.esoul.surpass.gui.screenshots.ScreenshotTour",
+                     screenshotsDir.absolutePath, dataDir.toString()])
+    }
+
+    doLast {
+        def sizesFile = new File(screenshotsDir, "sizes.properties")
+        def sizes = new Properties()
+        sizesFile.withInputStream { sizes.load(it) }
+        sizes.stringPropertyNames().sort().each { name ->
+            def (width, height) = sizes.getProperty(name).split("x")
+            def png = new File(screenshotsDir, "${name}.png")
+            def webp = new File(screenshotsDir, "${name}-${screenshotVersion}.webp").absolutePath
+            execOps.exec {
+                it.commandLine(ffmpeg.absolutePath, "-y", "-loglevel", "error", "-i", png.absolutePath, "-vf", "scale=${width}:${height}:flags=lanczos",
+                               "-c:v", "libwebp", "-pix_fmt", "yuva420p", "-quality", "90", webp)
+            }
+            png.delete()
+        }
+        sizesFile.delete()
+        println "Screenshots written to ${screenshotsDir}"
+    }
+}
+
+tasks.register("updateSiteScreenshots") {
+    group = "documentation"
+    description = "Copies the screenshots of -Pversion into docs/img, removes the other versions of them and updates docs/index.html."
+    mustRunAfter "screenshots"
+
+    def siteDir = file(findProperty("siteDir") ?: "${rootDir}/docs")
+
+    doLast {
+        def suffix = "-${screenshotVersion}.webp"
+        def shots = (screenshotsDir.listFiles() ?: []).findAll { it.name.endsWith(suffix) }.sort { it.name }
+        if (!shots) {
+            throw new GradleException("No *${suffix} files in ${screenshotsDir}. Run the 'screenshots' task with the same -Pversion first.")
+        }
+        def imgDir = new File(siteDir, "img")
+        def indexFile = new File(siteDir, "index.html")
+        def html = indexFile.getText("UTF-8")
+
+        shots.each { shot ->
+            def name = shot.name - suffix
+            def quoted = java.util.regex.Pattern.quote(name)
+            def matcher = html =~ /(src="img\/)${quoted}-[^"]+\.webp"/
+            if (!matcher.find()) {
+                throw new GradleException("No <img> for ${name} found in ${indexFile}")
+            }
+            html = matcher.replaceFirst("\$1${shot.name}\"")
+
+            imgDir.listFiles().findAll { it.name ==~ /${quoted}-\d.*\.webp/ && it.name != shot.name }.each {
+                println "Removing ${it.name}"
+                it.delete()
+            }
+            java.nio.file.Files.copy(shot.toPath(), new File(imgDir, shot.name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            println "Copied ${shot.name}"
+        }
+        indexFile.write(html, "UTF-8")
+        println "Updated ${indexFile}"
+    }
+}
