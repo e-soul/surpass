@@ -35,7 +35,7 @@ public interface CryptoService {
      *
      * @param key The key used for encryption.
      * @param data The data for encryption.
-     * @return The cipher text + salt, iv and format version.
+     * @return The encrypted data together with the format version and the parameters needed for decryption.
      * @throws GeneralSecurityException
      */
     byte[] encrypt(char[] key, byte[] data) throws GeneralSecurityException;
@@ -44,8 +44,9 @@ public interface CryptoService {
      * Decrypts data.
      *
      * @param key The key used for decryption.
-     * @param cipherInput The cipher text + salt, iv and format version.
+     * @param cipherInput The output of {@link #encrypt(char[], byte[])}.
      * @return The decrypted data.
+     * @throws CipherInputFormatException If the format is unsupported or the data is damaged or incomplete.
      * @throws GeneralSecurityException
      */
     byte[] decrypt(char[] key, byte[] cipherInput) throws GeneralSecurityException;

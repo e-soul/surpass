@@ -30,6 +30,7 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.esoul.surpass.crypto.api.CipherInputFormatException;
 import org.esoul.surpass.crypto.api.ContextAwareCryptoService;
 import org.esoul.surpass.crypto.api.ContextAwareCryptoServiceAbstractFactory;
 import org.esoul.surpass.crypto.api.CryptoService;
@@ -54,6 +55,12 @@ import org.esoul.surpass.table.api.SecretTable;
 public class Session {
 
     private static final Logger logger = System.getLogger(Session.class.getSimpleName());
+
+    /** The first byte of stored secrets is the format version. */
+    private static final byte LEGACY_FORMAT_VERSION = 0;
+
+    /** Secrets stored in the legacy format always decrypt to exactly this many bytes. */
+    private static final int LEGACY_CLEAR_TEXT_LEN = 65536;
 
     private CollaboratorFactory collaboratorFactory = null;
 
@@ -202,11 +209,15 @@ public class Session {
         }
     }
 
-    private void checkCanDecryptPassword(char[] passwordHash, char[] password, Collection<String> serviceIds) throws IOException, InvalidPasswordException {
+    private void checkCanDecryptPassword(char[] passwordHash, char[] password, Collection<String> serviceIds)
+            throws IOException, InvalidPasswordException, CipherInputFormatException {
         try {
             for (var serviceId : serviceIds) {
                 readCipherTextAndDecrypt(passwordHash, password, serviceId);
             }
+        } catch (CipherInputFormatException e) {
+            // Damaged or unsupported data is not a password problem.
+            throw e;
         } catch (GeneralSecurityException e) {
             throw new InvalidPasswordException(e);
         } catch (NoSuchFileException e) {
@@ -222,7 +233,12 @@ public class Session {
         if (cipherText.length == 0) {
             return cipherText;
         }
-        return cryptoService.decrypt(password, cipherText);
+        byte[] clearText = cryptoService.decrypt(password, cipherText);
+        // The legacy format has no integrity check, so a wrong password can decrypt without an error. The result then has a different length.
+        if (LEGACY_FORMAT_VERSION == cipherText[0] && LEGACY_CLEAR_TEXT_LEN != clearText.length) {
+            throw new GeneralSecurityException("Wrong password, or the data has been modified.");
+        }
+        return clearText;
     }
 
     /**

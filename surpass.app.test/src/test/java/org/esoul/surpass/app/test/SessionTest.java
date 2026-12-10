@@ -3,10 +3,13 @@ package org.esoul.surpass.app.test;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import org.esoul.surpass.app.ExistingDataNotLoadedException;
@@ -14,6 +17,7 @@ import org.esoul.surpass.app.InvalidPasswordException;
 import org.esoul.surpass.app.ServiceUnavailableException;
 import org.esoul.surpass.app.Session;
 import org.esoul.surpass.app.SessionFactory;
+import org.esoul.surpass.crypto.api.CipherInputFormatException;
 import org.esoul.surpass.persist.api.PersistenceDefaults;
 import org.esoul.surpass.table.api.EmptySequenceException;
 import org.esoul.surpass.table.api.MaxSizeExceededException;
@@ -25,6 +29,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 public class SessionTest {
+
+    private static final String LOCAL_FS = "org.esoul.surpass.persist.LocalFileSystemPersistenceService";
+
+    /** The master password of the vault in {@code legacy-vault.bin}, which was written before format version 1 and holds two secrets. */
+    private static final String LEGACY_MASTER_PASS = "legacy-master-password";
+
+    /** The legacy cipher decrypts {@code legacy-vault.bin} with this wrong password without reporting an error. */
+    private static final String LEGACY_UNDETECTED_WRONG_PASS = "wrong-106";
 
     @AfterEach
     public void tearDown() throws Exception {
@@ -90,6 +102,66 @@ public class SessionTest {
         session.storeData("123".toCharArray(), Collections.singletonList("org.esoul.surpass.persist.LocalFileSystemPersistenceService"));
         Assertions.assertThrows(InvalidPasswordException.class, () -> session.changeMasterPassAndStoreData("WRONG".toCharArray(), "abc".toCharArray(),
                 Collections.singletonList("org.esoul.surpass.persist.LocalFileSystemPersistenceService")));
+    }
+
+    @Test
+    public void testLegacyVaultIsMigratedOnStore(@TempDir Path tmp) throws Exception {
+        setupLegacyVault(tmp);
+        Session session = SessionFactory.create();
+        session.start();
+        session.loadData(LEGACY_MASTER_PASS.toCharArray(), LOCAL_FS);
+        checkLegacySecrets(session);
+
+        session.storeData(LEGACY_MASTER_PASS.toCharArray(), List.of(LOCAL_FS));
+        Assertions.assertEquals(1, Files.readAllBytes(PersistenceDefaults.getSecrets())[0], "Unexpected format version!");
+
+        Session reloaded = SessionFactory.create();
+        reloaded.start();
+        reloaded.loadData(LEGACY_MASTER_PASS.toCharArray(), LOCAL_FS);
+        checkLegacySecrets(reloaded);
+    }
+
+    @Test
+    public void testLegacyVaultRejectsUndetectedWrongPassword(@TempDir Path tmp) throws Exception {
+        byte[] legacyVault = setupLegacyVault(tmp);
+        Session session = SessionFactory.create();
+        session.start();
+        Assertions.assertThrows(GeneralSecurityException.class, () -> session.loadData(LEGACY_UNDETECTED_WRONG_PASS.toCharArray(), LOCAL_FS));
+
+        session.loadData(LEGACY_MASTER_PASS.toCharArray(), LOCAL_FS);
+        Assertions.assertThrows(InvalidPasswordException.class, () -> session.storeData(LEGACY_UNDETECTED_WRONG_PASS.toCharArray(), List.of(LOCAL_FS)));
+        Assertions.assertArrayEquals(legacyVault, Files.readAllBytes(PersistenceDefaults.getSecrets()));
+    }
+
+    @Test
+    public void testStoreOverDamagedVault(@TempDir Path tmp) throws Exception {
+        Fs.setupDataDir(tmp);
+        Session session = createSessionWithSecret1();
+        session.storeData("123".toCharArray(), List.of(LOCAL_FS));
+        byte[] vault = Files.readAllBytes(PersistenceDefaults.getSecrets());
+        byte[] truncated = Arrays.copyOf(vault, vault.length - 1);
+        Files.write(PersistenceDefaults.getSecrets(), truncated);
+
+        Assertions.assertThrows(CipherInputFormatException.class, () -> session.storeData("123".toCharArray(), List.of(LOCAL_FS)));
+        Assertions.assertArrayEquals(truncated, Files.readAllBytes(PersistenceDefaults.getSecrets()));
+    }
+
+    private byte[] setupLegacyVault(Path tmp) throws IOException {
+        Files.createDirectories(Fs.setupDataDir(tmp));
+        try (InputStream in = SessionTest.class.getResourceAsStream("legacy-vault.bin")) {
+            byte[] legacyVault = in.readAllBytes();
+            Files.write(PersistenceDefaults.getSecrets(), legacyVault);
+            return legacyVault;
+        }
+    }
+
+    private void checkLegacySecrets(Session session) {
+        SecretTable secretTable = session.getSecretTable();
+        Assertions.assertEquals(2, secretTable.getRowNumber());
+        Assertions.assertArrayEquals("oldpass-1".getBytes(UTF_8), secretTable.readSecret(0));
+        Assertions.assertArrayEquals("old-id-1".getBytes(UTF_8), secretTable.readIdentifier(0));
+        Assertions.assertArrayEquals("old-note1".getBytes(UTF_8), secretTable.readNote(0));
+        Assertions.assertArrayEquals("oldpass-2".getBytes(UTF_8), secretTable.readSecret(1));
     }
 
     private void checkSecret1(Session session, String masterPass)

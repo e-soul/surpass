@@ -33,4 +33,6 @@ module surpass.gui {
     requires java.datatransfer;
 
     requires com.formdev.flatlaf;
+    
+    exports org.esoul.surpass.gui;
 }

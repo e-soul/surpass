@@ -21,4 +21,6 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    // Test resources are outside the test module unless the module is patched with them.
+    jvmArgs "--patch-module", "surpass.app.test=${sourceSets.test.output.resourcesDir}"
 }

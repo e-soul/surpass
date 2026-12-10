@@ -29,35 +29,78 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.PBEParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
+import org.esoul.surpass.crypto.api.CipherInputFormatException;
 import org.esoul.surpass.crypto.api.CryptoService;
 
 /**
- * Uses a {@link Cipher} with configurable parameters for password-based encryption (PBE).
+ * Password-based encryption. Data is written in format version 1:
+ *
+ * <pre>
+ * [version - 1 byte][iteration count - 4 bytes][salt - 16 bytes][nonce - 12 bytes][payload length - 8 bytes][cipher text][tag - 16 bytes]
+ * </pre>
+ *
+ * The key is derived from the password with PBKDF2-HMAC-SHA-512 and the payload is encrypted with AES-256-GCM. Everything before the cipher text is the
+ * header. It is not encrypted but it is authenticated together with the cipher text. Integers are big-endian. The version is always the first byte and it
+ * determines the rest of the layout.
+ * <p>
+ * Format version 0 can still be decrypted. It has no integrity check, so decrypting it with a wrong key is not always detected.
  *
  * @author mgp
  */
 public class SimpleCipher implements CryptoService {
 
-    private static final String PBE_ALGO = System.getProperty(ConfigurationProperties.PBE_ALGO, "PBEWithHmacSHA512AndAES_128");
+    private static final byte VERSION_LEGACY = 0;
+
+    private static final byte VERSION_1 = 1;
+
+    private static final String KDF_ALGO = "PBKDF2WithHmacSHA512";
+
+    private static final String CIPHER_ALGO = "AES/GCM/NoPadding";
+
+    private static final String KEY_ALGO = "AES";
+
+    private static final int KEY_BITS = 256;
+
+    private static final String LEGACY_PBE_ALGO = System.getProperty(ConfigurationProperties.PBE_ALGO, "PBEWithHmacSHA512AndAES_128");
+
+    private static final int LEGACY_ITERATION_COUNT = Integer.getInteger(ConfigurationProperties.ITERATION_COUNT, 100);
+
+    private static final int LEGACY_SALT_LEN = Integer.getInteger(ConfigurationProperties.SALT_LEN, 16);
+
+    private static final int LEGACY_IV_LEN = Integer.getInteger(ConfigurationProperties.IV_LEN, 16);
 
     private static final String DIGEST_ALGO = System.getProperty(ConfigurationProperties.DIGEST_ALGO, "SHA-512");
 
-    private static final int ITERATION_COUNT = Integer.getInteger(ConfigurationProperties.ITERATION_COUNT, 100);
-
-    private static final int VERSION_INDEX = 0;
+    private static final String DAMAGED_MESSAGE = "The data is damaged or incomplete.";
 
     public static final int VERSION_LEN = 1;
 
-    public static final int SALT_LEN = Integer.getInteger(ConfigurationProperties.SALT_LEN, 16);
+    public static final int SALT_LEN = 16;
 
-    public static final int IV_LEN = Integer.getInteger(ConfigurationProperties.IV_LEN, 16);
+    public static final int NONCE_LEN = 12;
+
+    public static final int HEADER_LEN = VERSION_LEN + Integer.BYTES + SALT_LEN + NONCE_LEN + Long.BYTES;
+
+    public static final int TAG_LEN = 16;
+
+    /** The iteration count used for encryption. */
+    public static final int ITERATION_COUNT = 600_000;
+
+    /** The lowest iteration count accepted for decryption. */
+    public static final int MIN_ITERATION_COUNT = 220_000;
+
+    /** The highest iteration count accepted for decryption. Keeps damaged or hostile data from stalling the application. */
+    public static final int MAX_ITERATION_COUNT = 10_000_000;
 
     private SecureRandom secureRandom = new SecureRandom();
 
@@ -66,49 +109,87 @@ public class SimpleCipher implements CryptoService {
         byte[] salt = new byte[SALT_LEN];
         secureRandom.nextBytes(salt);
 
-        byte[] iv = new byte[IV_LEN];
-        secureRandom.nextBytes(iv);
+        byte[] nonce = new byte[NONCE_LEN];
+        secureRandom.nextBytes(nonce);
 
-        Cipher pbeCipher = createCipher(Cipher.ENCRYPT_MODE, key, salt, iv);
-        byte[] ciphertext = pbeCipher.doFinal(data);
-        return addParameters(salt, iv, ciphertext);
+        ByteBuffer output = ByteBuffer.allocate(HEADER_LEN + data.length + TAG_LEN);
+        output.put(VERSION_1).putInt(ITERATION_COUNT).put(salt).put(nonce).putLong(data.length);
+
+        Cipher cipher = createCipher(Cipher.ENCRYPT_MODE, key, salt, nonce, ITERATION_COUNT);
+        cipher.updateAAD(output.array(), 0, HEADER_LEN);
+        cipher.doFinal(data, 0, data.length, output.array(), HEADER_LEN);
+        return output.array();
     }
 
     @Override
     public byte[] decrypt(char[] key, byte[] cipherInput) throws GeneralSecurityException {
-        byte[] salt = Arrays.copyOfRange(cipherInput, VERSION_LEN, VERSION_LEN + SALT_LEN);
-        byte[] iv = Arrays.copyOfRange(cipherInput, VERSION_LEN + SALT_LEN, VERSION_LEN + SALT_LEN + IV_LEN);
-        byte[] cipherText = Arrays.copyOfRange(cipherInput, VERSION_LEN + SALT_LEN + IV_LEN, cipherInput.length);
-
-        Cipher pbeCipher = createCipher(Cipher.DECRYPT_MODE, key, salt, iv);
-        return pbeCipher.doFinal(cipherText);
+        if (cipherInput.length < VERSION_LEN) {
+            throw new CipherInputFormatException(DAMAGED_MESSAGE);
+        }
+        return switch (cipherInput[0]) {
+        case VERSION_LEGACY -> decryptLegacy(key, cipherInput);
+        case VERSION_1 -> decryptVersion1(key, cipherInput);
+        default -> throw new CipherInputFormatException(
+                "Unsupported format version " + Byte.toUnsignedInt(cipherInput[0]) + ". The data may have been written by a newer version of Surpass.");
+        };
     }
 
-    private Cipher createCipher(int mode, char[] key, byte[] salt, byte[] iv) throws GeneralSecurityException {
-        PBEKeySpec pbeKeySpec = new PBEKeySpec(key);
-        SecretKeyFactory secretKeyFactory = SecretKeyFactory.getInstance(PBE_ALGO);
-        SecretKey secretKey = secretKeyFactory.generateSecret(pbeKeySpec);
+    private byte[] decryptVersion1(char[] key, byte[] cipherInput) throws GeneralSecurityException {
+        if (cipherInput.length < HEADER_LEN + TAG_LEN) {
+            throw new CipherInputFormatException(DAMAGED_MESSAGE);
+        }
+        ByteBuffer header = ByteBuffer.wrap(cipherInput, VERSION_LEN, HEADER_LEN - VERSION_LEN);
+        int iterationCount = header.getInt();
+        if (iterationCount < MIN_ITERATION_COUNT || iterationCount > MAX_ITERATION_COUNT) {
+            throw new CipherInputFormatException("Unsupported iteration count " + iterationCount + ".");
+        }
+        byte[] salt = new byte[SALT_LEN];
+        header.get(salt);
+        byte[] nonce = new byte[NONCE_LEN];
+        header.get(nonce);
+        long payloadLen = header.getLong();
+        long actualPayloadLen = cipherInput.length - HEADER_LEN - TAG_LEN;
+        if (payloadLen != actualPayloadLen) {
+            throw new CipherInputFormatException(DAMAGED_MESSAGE + " Expected " + payloadLen + " bytes, found " + actualPayloadLen + ".");
+        }
 
-        PBEParameterSpec pbeParamSpec = new PBEParameterSpec(salt, ITERATION_COUNT, new IvParameterSpec(iv));
-
-        Cipher pbeCipher = Cipher.getInstance(PBE_ALGO);
-        pbeCipher.init(mode, secretKey, pbeParamSpec);
-        return pbeCipher;
+        Cipher cipher = createCipher(Cipher.DECRYPT_MODE, key, salt, nonce, iterationCount);
+        cipher.updateAAD(cipherInput, 0, HEADER_LEN);
+        try {
+            return cipher.doFinal(cipherInput, HEADER_LEN, cipherInput.length - HEADER_LEN);
+        } catch (AEADBadTagException e) {
+            throw (AEADBadTagException) new AEADBadTagException("Wrong password, or the data has been modified.").initCause(e);
+        }
     }
 
-    private byte[] addParameters(byte[] salt, byte[] iv, byte[] cipherText) {
-        byte[] result = new byte[VERSION_LEN + salt.length + iv.length + cipherText.length];
-        result[VERSION_INDEX] = 0;
-        for (int i = VERSION_LEN, j = 0; j < salt.length; i++, j++) {
-            result[i] = salt[j];
+    private Cipher createCipher(int mode, char[] key, byte[] salt, byte[] nonce, int iterationCount) throws GeneralSecurityException {
+        PBEKeySpec keySpec = new PBEKeySpec(key, salt, iterationCount, KEY_BITS);
+        byte[] keyBytes = null;
+        try {
+            keyBytes = SecretKeyFactory.getInstance(KDF_ALGO).generateSecret(keySpec).getEncoded();
+            Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
+            cipher.init(mode, new SecretKeySpec(keyBytes, KEY_ALGO), new GCMParameterSpec(TAG_LEN * Byte.SIZE, nonce));
+            return cipher;
+        } finally {
+            keySpec.clearPassword();
+            if (null != keyBytes) {
+                Arrays.fill(keyBytes, (byte) 0);
+            }
         }
-        for (int i = (VERSION_LEN + salt.length), j = 0; j < iv.length; i++, j++) {
-            result[i] = iv[j];
+    }
+
+    private byte[] decryptLegacy(char[] key, byte[] cipherInput) throws GeneralSecurityException {
+        int headerLen = VERSION_LEN + LEGACY_SALT_LEN + LEGACY_IV_LEN;
+        if (cipherInput.length <= headerLen) {
+            throw new CipherInputFormatException(DAMAGED_MESSAGE);
         }
-        for (int i = (VERSION_LEN + salt.length + iv.length), j = 0; j < cipherText.length; i++, j++) {
-            result[i] = cipherText[j];
-        }
-        return result;
+        byte[] salt = Arrays.copyOfRange(cipherInput, VERSION_LEN, VERSION_LEN + LEGACY_SALT_LEN);
+        byte[] iv = Arrays.copyOfRange(cipherInput, VERSION_LEN + LEGACY_SALT_LEN, headerLen);
+
+        SecretKey secretKey = SecretKeyFactory.getInstance(LEGACY_PBE_ALGO).generateSecret(new PBEKeySpec(key));
+        Cipher cipher = Cipher.getInstance(LEGACY_PBE_ALGO);
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, new PBEParameterSpec(salt, LEGACY_ITERATION_COUNT, new IvParameterSpec(iv)));
+        return cipher.doFinal(cipherInput, headerLen, cipherInput.length - headerLen);
     }
 
     @Override

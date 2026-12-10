@@ -22,7 +22,8 @@
 package org.esoul.surpass.core;
 
 /**
- * Configuration system property names.
+ * Configuration system property names. The PBE properties apply only to decrypting data in the legacy format (version 0). Data in newer formats carries its
+ * own parameters and ignores them.
  * 
  * @author mgp
  */
